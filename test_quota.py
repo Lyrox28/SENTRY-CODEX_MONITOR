@@ -1,7 +1,7 @@
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import queue
 import sys
 import tempfile
@@ -48,12 +48,17 @@ for line in sys.stdin:
 
 class Tests(unittest.TestCase):
     def test_cross_platform_storage_paths(self):
-        home=Path("/home/sample")
-        self.assertEqual(quota.platform_storage(home,"linux",{}),home/".local/share/SENTRY")
-        self.assertEqual(quota.platform_storage(home,"linux",{"XDG_DATA_HOME":"/alt"}),Path("/alt/SENTRY"))
-        self.assertEqual(quota.platform_storage(home,"linux",{"XDG_DATA_HOME":"relative"}),home/".local/share/SENTRY")
-        self.assertEqual(quota.platform_storage(home,"darwin",{"LOCALAPPDATA":"/ignored"}),home/"Library/Application Support/SENTRY")
-        self.assertEqual(quota.platform_storage(home,"win32",{"LOCALAPPDATA":"/win"}),Path("/win/SENTRY"))
+        # Use the target OS's path semantics regardless of which CI host runs us.
+        home=PurePosixPath("/home/sample")
+        with patch.object(quota, "Path", PurePosixPath):
+            self.assertEqual(quota.platform_storage(home,"linux",{}),home/".local/share/SENTRY")
+            self.assertEqual(quota.platform_storage(home,"linux",{"XDG_DATA_HOME":"/alt"}),PurePosixPath("/alt/SENTRY"))
+            self.assertEqual(quota.platform_storage(home,"linux",{"XDG_DATA_HOME":"relative"}),home/".local/share/SENTRY")
+            self.assertEqual(quota.platform_storage(home,"darwin",{"LOCALAPPDATA":"/ignored"}),home/"Library/Application Support/SENTRY")
+        win_home=PureWindowsPath("C:/Users/Sample")
+        with patch.object(quota, "Path", PureWindowsPath):
+            self.assertEqual(quota.platform_storage(win_home,"win32",{}),win_home/"AppData"/"Local"/"SENTRY")
+            self.assertEqual(quota.platform_storage(win_home,"win32",{"LOCALAPPDATA":"D:/Local"}),PureWindowsPath("D:/Local/SENTRY"))
 
     @unittest.skipIf(os.name=="nt","POSIX executable bit fixture")
     def test_detects_executable_codex_and_refuses_invalid_explicit_path(self):
@@ -302,7 +307,7 @@ for line in sys.stdin:
 
     def test_sentry_prefers_new_storage_without_moving_legacy_sign_ins(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td)
+            root=Path(td).resolve()  # A Windows temporary directory can use an 8.3 alias.
             old=root/"CodexQuota"
             with patch.object(quota,"BASE",old):
                 old_name,old_home=quota.allocate_profile()
@@ -360,7 +365,7 @@ for line in sys.stdin:
                     break
                 time.sleep(.01)
             sign.assert_called_once()
-            self.assertEqual(sign.call_args.args[:3],("mock-codex","account-1",Path(td)/"profiles"/"account-1"))
+            self.assertEqual(sign.call_args.args[:3],("mock-codex","account-1",(Path(td)/"profiles"/"account-1").resolve()))
 
     def test_remove_restore_persists_without_touching_profile(self):
         with tempfile.TemporaryDirectory() as td, patch.object(quota,"BASE",Path(td)):
