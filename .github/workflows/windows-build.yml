@@ -1,0 +1,31 @@
+name: Build SENTRY for Windows
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  standalone:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up x64 Python for the build only
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Test, package, and launch SENTRY
+        shell: cmd
+        run: call Build-EXE.cmd
+      - name: Save verified build files
+        uses: actions/upload-artifact@v7
+        with:
+          name: SENTRY-Windows-x64
+          path: |
+            dist/SENTRY.exe
+            dist/LICENSES.txt
+            dist/SHA256.txt
+          if-no-files-found: error

@@ -6,24 +6,12 @@ when Codex reports a usable amount.
 
 ## Windows (x64)
 
-1. Install [Python 3.10 or later](https://www.python.org/downloads/windows/).
-   Include **Tcl/Tk** and add Python to **PATH** if the installer offers those
-   options. If you already have working Python with Tk, skip this step.
-2. Install the [official Codex CLI](https://github.com/openai/codex#installing-and-running-codex-cli).
-   On Windows with WinGet, you can use:
-   ```powershell
-   winget install --id OpenAI.Codex --exact
-   ```
-3. Open a fresh PowerShell window for the one-time checks:
-   ```powershell
-   python -m tkinter
-   codex --version
-   ```
-   The first command opens a small Tk test window. Close it after it opens.
-4. Download `SENTRY.exe` from Releases and double-click it. No terminal or
-   installer is required to open SENTRY itself. If Windows cannot find
-   `pythonw.exe`, repair the Python installation or check the Python windowed
-   entry in Windows **Manage app execution aliases**. This build is unsigned.
+1. Install the [official Codex CLI](https://github.com/openai/codex#installing-and-running-codex-cli).
+   SENTRY needs the native `codex.exe`, not an npm `.cmd` shim.
+2. Download the **standalone** `SENTRY.exe` from a release that explicitly
+   lists it and double-click it. This Windows x64 build bundles Python
+   and Tcl/Tk; no separate Python installation, setup installer or
+   terminal is needed to open it. The EXE is unsigned.
 
 ## macOS preview (Apple Silicon and Intel)
 
@@ -67,9 +55,6 @@ numbering; deleted ones do not. Custom titles stay in place, and a
 signed-in account without a custom title uses the part of its email
 before `@`.
 
-The latest Windows EXE includes these updates. The macOS and Linux previews
-are separate builds.
-
 ## Add an account
 
 In SENTRY, click **+ → Open in browser**. Sign in to the intended account in
@@ -85,10 +70,20 @@ There is no standalone Android APK yet. The
 [official Codex usage page](https://chatgpt.com/codex/settings/usage) works for
 the account currently signed in.
 
-## Build from source
+## Build the standalone Windows EXE
 
-On Windows, open the source folder in VS Code and press **Ctrl+Shift+B** to
-build `dist\SENTRY.exe` with PyInstaller. This is only for rebuilding the
-source, not for running the downloaded EXE. The platform source bundle also
-includes the macOS and Linux packaging scripts. See [LICENSES.txt](LICENSES.txt)
-for third-party notices.
+**GitHub:** Commit this source, including `.github/workflows/windows-build.yml`,
+to the default branch. Open **Actions → Build SENTRY for Windows → Run workflow**.
+After the run passes, open **Artifacts → SENTRY-Windows-x64** and extract the ZIP.
+The workflow is manual, needs no Codex login, and never publishes a release.
+
+**Local Windows:** Use x64 Python 3.13 with Tcl/Tk for building only. Open the
+source folder in VS Code and press **Ctrl+Shift+B** (or run `Build-EXE.cmd`).
+The build produces `dist/SENTRY.exe`, `dist/LICENSES.txt`, and `dist/SHA256.txt`.
+
+Both routes run the unit tests, then launch the frozen GUI with Python removed
+from PATH and an empty temporary profile store. The check verifies Tk, the
+embedded assets and a native SENTRY window icon, not the taskbar's pinned
+shortcut. To verify pinning, open the EXE on Windows, confirm the cyan S appears
+in the taskbar, pin it, close the app, then reopen it from that pin. If an
+old pin points to Python or an earlier launcher, remove that pin first.

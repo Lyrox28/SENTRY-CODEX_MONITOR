@@ -1043,6 +1043,8 @@ def draw_deck(canvas,family,width,ids,rows,state,selected,now,*,show_monthly=Tru
 
 def embedded_icon(name):
     path=Path(__file__).parent / "icons" / (name+".png")
+    if path.is_file():
+        return path.read_bytes()
     loader=globals().get("__loader__")
     if hasattr(loader,"get_data"):
         return loader.get_data(str(path))
@@ -1108,7 +1110,61 @@ class InlineSheet:
         if self.previous_focus is not None and self.previous_focus.winfo_exists():
             self.previous_focus.focus_set()
 
-def gui(exe):
+WINDOWS_APP_ID = "Sentry.CodexMonitor"
+
+def set_windows_app_id():
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    try:
+        set_id = ctypes.WinDLL("shell32").SetCurrentProcessExplicitAppUserModelID
+        set_id.argtypes = [ctypes.c_wchar_p]
+        set_id.restype = ctypes.c_long
+        return set_id(WINDOWS_APP_ID) == 0
+    except (AttributeError, OSError):
+        return False
+
+def create_root(tk):
+    app_id_set = set_windows_app_id()
+    root = tk.Tk()
+    root.withdraw()
+    icon_set = False
+    ico = Path(__file__).resolve().with_name("icons") / "SENTRY.ico"
+    if sys.platform == "win32" and ico.is_file():
+        try:
+            root.iconbitmap(str(ico))
+            root.iconbitmap(default=str(ico))
+            icon_set = True
+        except tk.TclError:
+            pass
+    return root, app_id_set, icon_set
+
+def restore_native_dll_search():
+    # In a frozen Windows build, do this after Tk and its resources load,
+    # before starting either external Codex processes or the sign-in browser.
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        import ctypes
+        reset = ctypes.WinDLL("kernel32", use_last_error=True).SetDllDirectoryW
+        reset.argtypes = [ctypes.c_wchar_p]
+        reset.restype = ctypes.c_int
+        if not reset(None):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+def has_native_window_icon(root):
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL("user32")
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    hwnd = user32.GetAncestor(root.winfo_id(), 2)  # GA_ROOT (Tk wrapper)
+    return bool(hwnd and any(user32.SendMessageW(hwnd, 0x007F, size, 0)
+                             for size in (1, 0)))  # WM_GETICON
+
+def gui(exe, *, smoke_output=None):
     import tkinter as tk
     from tkinter import ttk
     q = queue.Queue()
@@ -1132,13 +1188,7 @@ def gui(exe):
         aliases = {}
     aliases = {k:v for k,v in aliases.items() if isinstance(v,str)}
     order = ["reset5", False]
-    if os.name=="nt":
-        try:
-            import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Sentry.CodexMonitor")
-        except (AttributeError,OSError):
-            pass
-    root = tk.Tk()
+    root, app_id_set, native_icon_set = create_root(tk)
     root.title("SENTRY")
     root.geometry("990x585")
     root.minsize(720, 360)
@@ -1163,7 +1213,7 @@ def gui(exe):
             images[icon]=tk.PhotoImage(data=data)
         except (OSError,tk.TclError):
             pass
-    if "sentry" in images:
+    if not native_icon_set and "sentry" in images:
         root.iconphoto(True,*(images[k] for k in ("sentry","sentry-32","sentry-16") if k in images))
     hint=tk.StringVar(value="")
     ttk.Label(frame,textvariable=hint,style="Muted.TLabel").pack(side="bottom",fill="x",anchor="w",pady=(5,0))
@@ -1822,6 +1872,26 @@ def gui(exe):
             w.join(timeout=3)
         root.destroy()
     root.protocol("WM_DELETE_WINDOW",close)
+    restore_native_dll_search()
+    root.deiconify()
+    if smoke_output is not None:
+        try:
+            root.update_idletasks()
+            root.update()
+            smoke_output.write_text(json.dumps({
+                "frozen": bool(getattr(sys, "frozen", False)),
+                "using_exe": Path(sys.executable).name.lower() == "sentry.exe",
+                "window": root.title(),
+                "visible": bool(root.winfo_viewable()),
+                "app_id_set": app_id_set,
+                "ico_loaded": native_icon_set,
+                "native_window_icon": has_native_window_icon(root),
+                "toolbar_assets": all(k in images for k in ("add", "sort", "sentry")),
+                "tk": root.tk.call("package", "provide", "Tk"),
+            }), encoding="utf-8")
+        finally:
+            root.destroy()
+        return
     add_rows()
     sweep_deletions()
     root.after(30000,scheduled_cleanup)
@@ -1870,8 +1940,7 @@ def gui_notice(message):
     except ImportError:
         return False
     try:
-        root=tk.Tk()
-        root.withdraw()
+        root, _, _ = create_root(tk)
         try:
             messagebox.showerror("SENTRY",message,parent=root)
         finally:
@@ -1884,10 +1953,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex", help="Path to the official Codex executable")
     parser.add_argument("--gui-launch", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--windows-smoke-report", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--check", action="store_true", help="Check local prerequisites without signing in")
     parser.add_argument("action", nargs="?", choices=["add"])
     parser.add_argument("name", nargs="?")
     args = parser.parse_args()
+    if args.windows_smoke_report is not None:
+        if sys.platform != "win32" or not getattr(sys, "frozen", False):
+            parser.error("This check is for the packaged Windows application.")
+        global BASE
+        original_base = BASE
+        try:
+            with tempfile.TemporaryDirectory(prefix="sentry-smoke-") as folder:
+                # Name deliberately differs from production so legacy fallback is disabled.
+                BASE = Path(folder) / "SmokeData"
+                gui(None, smoke_output=args.windows_smoke_report)
+        finally:
+            BASE = original_base
+        return
     if args.action == "add":
         try:
             home = create_profile(args.name or "", reuse=True)
