@@ -1,0 +1,14 @@
+__pycache__/
+.build-venv/
+build/
+dist/
+*.spec
+.env
+.env.*
+*.key
+*.pem
+auth.json
+profiles/
+CodexQuota/
+
+/SENTRY/
