@@ -1,0 +1,13 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "SENTRY",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/quota.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    }
+  ]
+}
