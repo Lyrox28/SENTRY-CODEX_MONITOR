@@ -9,6 +9,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -18,27 +19,61 @@ from urllib.parse import urlsplit
 import webbrowser
 
 LABEL = re.compile(r"[a-z][a-z0-9-]{0,23}\Z")
-BASE = Path(os.getenv("LOCALAPPDATA", str(Path.home() / ".local" / "share"))) / "SENTRY"
+def platform_storage(home=None,platform=None,environ=None):
+    home=Path.home() if home is None else Path(home)
+    platform=sys.platform if platform is None else platform
+    environ=os.environ if environ is None else environ
+    if platform=="win32":
+        return Path(environ.get("LOCALAPPDATA",home/"AppData"/"Local"))/"SENTRY"
+    if platform=="darwin":
+        return home/"Library"/"Application Support"/"SENTRY"
+    base=Path(environ.get("XDG_DATA_HOME") or home/".local"/"share")
+    if not base.is_absolute():
+        base=home/".local"/"share"
+    return base/"SENTRY"
+
+BASE = platform_storage()
 POLL = 60
+MONTHLY_TARGET = Decimal(250)
 AUTH_ENV = {"CODEX_HOME", "CODEX_SQLITE_HOME", "OPENAI_API_KEY", "CODEX_API_KEY",
             "OPENAI_BASE_URL", "CODEX_ACCESS_TOKEN", "CHATGPT_BASE_URL"}
 
 def legacy_base():
     return BASE.with_name("CodexQuota") if BASE.name == "SENTRY" else None
 
-def profile_roots():
+def profile_slots():
     old=legacy_base()
-    # Keep legacy homes on their exact original paths; Codex owns their sign-ins.
-    return (old / "profiles", BASE / "profiles") if old is not None else (BASE / "profiles",)
+    current=("current",BASE/"profiles")
+    return (("legacy",old/"profiles"),current) if old is not None else (current,)
+
+def profile_roots():
+    return tuple(root for _,root in profile_slots())
+
+def deletion_record(slot,name):
+    if slot not in {"current","legacy"} or not LABEL.fullmatch(name) or name=="default":
+        raise ValueError("Not a SENTRY profile ID.")
+    return BASE/"pending-delete"/f"{slot}-{name}.json"
+
+def deletion_state(slot,name):
+    try:
+        raw=json.loads(deletion_record(slot,name).read_text(encoding="utf-8"))
+    except (OSError,ValueError):
+        return None
+    val=raw.get("state") if isinstance(raw,dict) else None
+    return val if val in ("pending","done") else None
+
+def reserved_for_delete(name):
+    return any(deletion_state(slot,name) is not None for slot,_ in profile_slots())
 
 def profiles():
     found={}
-    for root in profile_roots():
+    for slot,root in profile_slots():
         if root.is_dir():
             for p in sorted(root.iterdir()):
-                if LABEL.fullmatch(p.name) and p.name != "default" and p.is_dir() and p.resolve() == root.resolve() / p.name:
+                if (LABEL.fullmatch(p.name) and p.name!="default" and p.is_dir()
+                    and p.resolve()==root.resolve()/p.name and deletion_state(slot,p.name) is None):
                     found.setdefault(p.name,p.resolve())
-    yield from sorted(found.items())
+    yield from sorted(found.items(),key=lambda pair: profile_order_key(pair[0]))
 
 def preference_source(path):
     if path.name not in {"labels.json","hidden.json"}:
@@ -59,6 +94,8 @@ def app_env(home):
 def create_profile(name, reuse=False):
     if not LABEL.fullmatch(name) or name == "default":
         raise ValueError("Use a name like edu-2 (lowercase letters, digits or hyphens).")
+    if reserved_for_delete(name):
+        raise FileExistsError("Profile was permanently removed. Add a new profile instead.")
     roots=profile_roots()
     selected=roots[-1]
     for other in roots[:-1]:
@@ -88,20 +125,58 @@ def hidden_profiles(path):
         return set()
     return {n for n in value if isinstance(n,str) and LABEL.fullmatch(n)} if isinstance(value,list) else set()
 
-def save_hidden(path, names):
+def save_json(path, value):
     path.parent.mkdir(parents=True,exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=path.parent,delete=False) as f:
-        temp=Path(f.name)
+    temp=None
     try:
-        temp.write_text(json.dumps(sorted(names)),encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=path.parent,delete=False) as f:
+            temp=Path(f.name)
+            json.dump(value,f,indent=2)
         temp.replace(path)
     finally:
-        temp.unlink(missing_ok=True)
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+def save_hidden(path, names):
+    save_json(path,sorted(names))
+
+def parse_monthly_cap(text):
+    if text is None or (isinstance(text,str) and text.strip().casefold() in ("","none")):
+        return None
+    value=amount(text.strip()) if isinstance(text,str) else None
+    if value is None or not Decimal("0.01") <= value <= Decimal("1000000000"):
+        raise ValueError("Enter an amount from 0.01 to 1,000,000,000 credits, without commas.")
+    return value
+
+def monthly_entry_value(cap):
+    return format(cap,"f") if cap is not None else ""
+
+def read_display_settings(path):
+    defaults={"show_monthly":True,"monthly_cap":MONTHLY_TARGET}
+    try:
+        raw=json.loads(path.read_text(encoding="utf-8"))
+    except (OSError,ValueError):
+        return defaults
+    if not isinstance(raw,dict):
+        return defaults
+    if type(raw.get("show_monthly")) is bool:
+        defaults["show_monthly"]=raw["show_monthly"]
+    if "monthly_cap" in raw:
+        try:
+            defaults["monthly_cap"]=parse_monthly_cap(raw["monthly_cap"])
+        except ValueError:
+            pass
+    return defaults
+
+def save_display_settings(path,show_monthly,text):
+    cap=parse_monthly_cap(text)
+    save_json(path,{"show_monthly":bool(show_monthly),"monthly_cap":format(cap,"f") if cap is not None else None})
+    return {"show_monthly":bool(show_monthly),"monthly_cap":cap}
 
 def allocate_profile():
     for number in range(1, 10001):
         name = f"account-{number}"
-        if any(os.path.lexists(root / name) for root in profile_roots()):
+        if reserved_for_delete(name) or any(os.path.lexists(root / name) for root in profile_roots()):
             continue
         try:
             return name, create_profile(name)
@@ -109,19 +184,102 @@ def allocate_profile():
             continue
     raise ValueError("No available profile slots.")
 
-def profile_label(name, aliases):
+def profile_order_key(name):
+    auto=re.fullmatch(r"account-([0-9]+)",name)
+    return (1,int(auto.group(1)),name) if auto else (0,0,name.casefold())
+
+def profile_positions(roster):
+    """Count registered profiles, including hidden ones, but not permanently deleted ones."""
+    return {name:i for i,name in enumerate(roster,1)}
+
+def profile_label(name, aliases, identity=None, visible_number=None):
     if name in aliases:
         return aliases[name]
+    if identity and isinstance(identity[0],str):
+        local,sep,domain=identity[0].rpartition("@")
+        value="".join(ch for ch in local if ch.isprintable()).strip()
+        if sep and domain and value:
+            return value[:40]
     if re.fullmatch(r"account-[0-9]+", name):
-        return "Account " + name.split("-", 1)[1]
+        return "Account " + (str(visible_number) if visible_number is not None else name.split("-",1)[1])
     return name
 
 def command(exe, name, verb):
-    if verb not in ("login", "app-server"):
+    if verb not in ("login", "logout", "app-server"):
         raise ValueError("Unsupported Codex command")
     if not LABEL.fullmatch(name) or name == "default":
         raise ValueError("Only checker-managed profiles are supported")
     return [exe, "-c", 'cli_auth_credentials_store="keyring"', verb]
+
+def physical_delete(slot,name,delays=(0,.15,.35,.65,1.0)):
+    """Finish an already confirmed local delete. Never sign out or touch other profiles."""
+    root=dict(profile_slots()).get(slot)
+    if root is None or deletion_state(slot,name)!="pending":
+        return deletion_state(slot,name)=="done"
+    root=root.resolve()
+    original=root/name
+    tomb=root/("._sentry_deleted_"+name)
+    for delay in delays:
+        if delay:
+            time.sleep(delay)
+        if deletion_state(slot,name)=="done":
+            return True
+        try:
+            for p in (original,tomb):
+                if os.path.lexists(p) and (p.is_symlink() or p.resolve()!=p or not p.is_dir()):
+                    return False
+            if os.path.lexists(original):
+                if os.path.lexists(tomb):
+                    return False
+                original.rename(tomb)
+            if os.path.lexists(tomb):
+                shutil.rmtree(tomb)
+            save_json(deletion_record(slot,name),{"state":"done"})
+            return True
+        except OSError:
+            continue
+    return False
+
+def cleanup_pending_profiles(exclude=()):
+    folder=BASE/"pending-delete"
+    if not folder.is_dir():
+        return
+    names=set(exclude)
+    for p in folder.glob("*.json"):
+        slot,_,name=p.stem.partition("-")
+        if (slot in dict(profile_slots()) and LABEL.fullmatch(name) and name!="default"
+            and name not in names and deletion_state(slot,name)=="pending"):
+            physical_delete(slot,name)
+
+def delete_managed_profile(exe,name,home):
+    """Remove one explicitly confirmed local SENTRY profile, never the default Codex home."""
+    try:
+        registered=dict(profiles()).get(name)
+        if registered is None or Path(home)!=registered or registered.is_symlink() or not registered.is_dir():
+            return False,"This is not a registered SENTRY profile. Nothing was deleted."
+        slot=next((key for key,root in profile_slots() if root.resolve()/name==registered),None)
+        if slot is None or registered.resolve()!=registered:
+            return False,"SENTRY refuses redirected profile folders. Nothing was deleted."
+        config=registered/"config.toml"
+        # Older builds could remove config.toml before an open Windows file blocked the delete.
+        # The existing direct child of a SENTRY-owned profile root can still be safely retried.
+        if os.path.lexists(config) and (config.is_symlink() or not config.is_file()
+            or config.read_text(encoding="utf-8").strip()!='cli_auth_credentials_store = "keyring"'):
+            return False,"The profile configuration no longer matches SENTRY. Nothing was deleted."
+        result=subprocess.run(command(exe,name,"logout"),cwd=registered,env=app_env(registered),
+                              stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),timeout=15,check=False)
+        if result.returncode:
+            return False,"Codex could not confirm local sign-out. The profile folder was kept."
+    except (OSError,subprocess.TimeoutExpired,ValueError):
+        return False,"Could not complete local sign-out. The profile folder was kept."
+    try:
+        save_json(deletion_record(slot,name),{"state":"pending"})
+    except OSError:
+        return False,"Codex signed out, but SENTRY could not save the pending deletion. Retry when storage is writable."
+    if physical_delete(slot,name):
+        return True,"Deleted from SENTRY. The ChatGPT account itself was not deleted."
+    return True,"Removed from SENTRY. Cleanup of a locked local folder will retry automatically."
 
 def official_login_url(url):
     if not isinstance(url,str) or not url or len(url)>8192 or any(ord(c)<=32 or c in "\\" for c in url):
@@ -500,6 +658,46 @@ def concise_status(status):
         return "Sign-in required"
     return status
 
+def image_for(tk,name,root):
+    raw=base64.b64encode(embedded_icon(name)).decode("ascii")
+    return tk.PhotoImage(master=root,data=raw)
+
+def attach_hud_controls(root,ttk,style):
+    import tkinter as tk
+    names=("skin-normal","skin-hover","skin-pressed","skin-disabled","skin-primary",
+           "skin-primary_hover","switch-on","switch-off","switch-on-focus","switch-off-focus")
+    try:
+        imgs={name:image_for(tk,name,root) for name in names}
+    except (OSError,tk.TclError):
+        return
+    root._sentry_theme_images=imgs
+    for key,button,base,hover in (
+        ("Button","TButton","skin-normal","skin-hover"),
+        ("Primary","Primary.TButton","skin-primary","skin-primary_hover"),
+    ):
+        surface="Sentry."+key+"Surface"
+        style.element_create(surface,"image",imgs[base],
+                             ("disabled",imgs["skin-disabled"]),("pressed",imgs["skin-pressed"]),
+                             ("active",imgs[hover]),("focus",imgs[hover]),border=(8,7),sticky="nsew")
+        style.layout(button,[(surface,{"sticky":"nsew","children":[("Button.padding",{
+            "sticky":"nsew","children":[("Button.label",{"sticky":"nsew"})]})]})])
+    style.configure("Primary.TButton",foreground="#b7faff")
+    style.map("Primary.TButton",foreground=[("disabled","#718891"),("!disabled","#b7faff")])
+    style.element_create("Sentry.ToggleIndicator","image",imgs["switch-off"],
+                         ("selected","focus",imgs["switch-on-focus"]),
+                         ("selected",imgs["switch-on"]),("focus",imgs["switch-off-focus"]),
+                         ("active",imgs["switch-off-focus"]),sticky="")
+    style.layout("HUD.TCheckbutton",[("Checkbutton.padding",{"sticky":"nsew","children":[
+        ("Sentry.ToggleIndicator",{"side":"left","sticky":""}),
+        ("Checkbutton.label",{"side":"left","sticky":"w"})]})])
+    style.configure("HUD.TCheckbutton",foreground="#e8eff6",background="#080b0f",padding=(1,6))
+    style.map("HUD.TCheckbutton",background=[("active","#080b0f"),("pressed","#080b0f")],
+              foreground=[("focus","#9ff4fa"),("active","#9ff4fa")])
+    # ttk Menubutton is only the toolbar's sort button.
+    style.configure("TMenubutton",background="#101d27",foreground="#d0f5fa",
+                    bordercolor="#2b5361",lightcolor="#101d27",darkcolor="#101d27",padding=(8,6))
+    style.map("TMenubutton",background=[("active","#16333f"),("pressed","#123340")])
+
 def command_theme(root, ttk):
     c=COMMAND
     try:
@@ -513,6 +711,12 @@ def command_theme(root, ttk):
     style.theme_use("clam")
     style.configure(".",background=c["background"],foreground=c["ink"],font=regular)
     style.configure("Terminal.TFrame",background=c["surface"])
+    style.configure("OverlayBorder.TFrame",background="#376370")
+    style.configure("Error.TLabel",foreground="#ffc1aa")
+    style.configure("Restore.Treeview",background="#0b1620",fieldbackground="#0b1620",
+                    foreground="#e8eff6",rowheight=34,borderwidth=0,relief="flat")
+    style.map("Restore.Treeview",background=[("selected","#174456")],foreground=[("selected","#c0fbff")])
+    style.configure("Restore.TLabel",foreground="#8fb4c3",font=(family,9,"bold"))
     style.configure("TLabel",background=c["background"],foreground=c["ink"])
     style.configure("Muted.TLabel",foreground=c["muted"],font=(family,10,"normal"))
     style.configure("Amber.TLabel",foreground=c["amber"],font=(family,10,"normal"))
@@ -537,6 +741,7 @@ def command_theme(root, ttk):
     for axis in ("Vertical","Horizontal"):
         style.configure(axis+".TScrollbar",background=c["panel"],troughcolor=c["surface"],
                         bordercolor=c["outline"],arrowcolor=c["amber"])
+    attach_hud_controls(root,ttk,style)
     return family
 
 def status_tone(status):
@@ -568,7 +773,7 @@ SORT_OPTIONS = (
     ("left5","5h remaining %"),("left7","7d remaining %"),
     ("reset5","5h next reset"),("reset7","7d next reset"),
     ("monthly_amount","Monthly used amount"),("monthly_pct","Monthly used %"),
-    ("monthly_remaining_pct","Monthly gauge %"),
+    ("monthly_remaining_pct","Monthly gauge %"),("monthly_balance","Monthly credits left"),
 )
 
 def exact_window(limits, minutes, now):
@@ -578,13 +783,15 @@ def active_monthly(details,now):
     m=details.get("monthly",{})
     return m if m.get("reset") is None or m["reset"]>now else {}
 
-def metric(code, limits, details, now):
+def metric(code, limits, details, now,monthly_cap=MONTHLY_TARGET):
     if code in {"left5","reset5","left7","reset7"}:
         window=exact_window(limits,300 if code.endswith("5") else 10080,now)
         return window[3] if window and code.startswith("reset") else window[1] if window else None
     m=active_monthly(details,now)
     if code=="monthly_remaining_pct":
-        return monthly_gauge(details,now)[0]
+        return monthly_gauge(details,now,monthly_cap)[0]
+    if code=="monthly_balance":
+        return monthly_snapshot(details,now,monthly_cap)[0]
     if code=="monthly_pct":
         used_pct=m.get("used_pct")
         if used_pct is not None:
@@ -592,20 +799,20 @@ def metric(code, limits, details, now):
         cap=m.get("cap")
         used=m.get("used")
         if not m.get("unlimited") and used is not None:
-            denominator=cap if cap is not None else MONTHLY_TARGET if m.get("unit")=="credit" else None
+            denominator=cap if cap is not None else monthly_cap if m.get("unit")=="credit" else None
             if denominator is not None and denominator>0:
                 return min(Decimal(100),used*100/denominator)
         return None
     return m.get("used") if code=="monthly_amount" else None
 
-def rank_profiles(code, descending, rows, now):
+def rank_profiles(code, descending, rows, now, monthly_cap=MONTHLY_TARGET):
     if code == "name":
         return sorted(rows,key=lambda name:(rows[name][0].casefold(),name),reverse=descending)
     values={}
     by_unit={}
     for name in sorted(rows):
         _,limits,details=rows[name]
-        value=values[name]=metric(code,limits,details,now)
+        value=values[name]=metric(code,limits,details,now,monthly_cap)
         if code=="monthly_amount" and value is not None:
             unit=active_monthly(details,now).get("unit")
             by_unit.setdefault(unit,{})[name]=value
@@ -631,10 +838,8 @@ def amount_label(value,unit):
         txt=txt.rstrip("0").rstrip(".")
     return f"USD {txt}" if unit=="usd" else f"{txt} credits"
 
-MONTHLY_TARGET = Decimal(250)
-
-def monthly_gauge(details,now):
-    """Show a known numeric credit amount, never an inferred credit figure from a percent."""
+def monthly_snapshot(details,now,monthly_cap):
+    """Prefer actual credit values; no balance can be inferred from a remaining percentage."""
     m=active_monthly(details,now)
     unit=m.get("unit","credit")
     cap=m.get("cap")
@@ -644,19 +849,28 @@ def monthly_gauge(details,now):
     if remaining is None and unit=="credit" and used is not None and not m.get("unlimited"):
         if cap is not None:
             remaining=max(Decimal(0),cap-used)
-        else:
-            remaining=max(Decimal(0),MONTHLY_TARGET-used)
+        elif monthly_cap is not None:
+            remaining=max(Decimal(0),monthly_cap-used)
             source="target"
     if remaining is None:
         balance=details.get("credit_balance")
         if isinstance(balance,Decimal):
             remaining=balance
             source="balance"
+    return (remaining,source) if remaining is not None else (None,"unknown")
+
+def monthly_gauge(details,now,monthly_cap=MONTHLY_TARGET):
+    remaining,source=monthly_snapshot(details,now,monthly_cap)
     if remaining is None:
         return None,"-","unknown",""
-    pct=0 if remaining==0 else max(1,round(remaining*100/MONTHLY_TARGET))
+    if monthly_cap is None:
+        value=amount_label(remaining,"credit").removesuffix(" credits")
+        if len(value)>11:
+            value=format(remaining,".3E")
+        return None,value,source,"Credit balance" if source=="balance" else "Credits left"
+    pct=0 if remaining==0 else max(1,round(remaining*100/monthly_cap))
     value=f"{pct}%" if pct<10000 else ">9999%"
-    detail=("Balance: " if source=="balance" else "")+amount_label(remaining,"credit").removesuffix(" credits")+" / 250 credits"
+    detail=("Balance: " if source=="balance" else "")+amount_label(remaining,"credit").removesuffix(" credits")+" / "+amount_label(monthly_cap,"credit")
     return pct,value,source,detail
 
 WORDMARK = (
@@ -690,8 +904,51 @@ def draw_wordmark(canvas,phase,family):
         travel-=length
     canvas.create_text(181,10,text="CODEX MONITOR",fill="#a5bdc9",font=(family,12,"normal"),anchor="nw")
 
-def draw_deck(canvas,family,width,ids,rows,state,selected,now):
+class GaugeMotion:
+    """Animate a visual, never a reading or a sort key."""
+    duration=.40
+    def __init__(self):
+        self.entries={}
+        self.seen=set()
+        self.running=False
+
+    def begin(self):
+        self.seen.clear()
+        self.running=False
+
+    def sample(self,key,pct,value,now):
+        self.seen.add(key)
+        if value in ("-","—"):
+            self.entries.pop(key,None)
+            return None,0.0
+        goal=min(100,max(0,pct)) if pct is not None else None
+        old=self.entries.get(key)
+        signature=(goal,value)
+        if old is None or old[0]!=signature:
+            initial=self.at(old,now)[0] if old else None
+            old=(signature,float(initial or 0),now)
+            self.entries[key]=old
+        level,phase=self.at(old,now)
+        self.running=self.running or phase<1
+        return level,max(0,1-phase)
+
+    def at(self,old,now):
+        (goal,_),initial,started=old
+        phase=min(1,max(0,(now-started)/self.duration))
+        ease=1-(1-phase)**3
+        level=initial+(goal-initial)*ease if goal is not None else None
+        return level,phase
+
+    def finish(self):
+        for key in list(self.entries.keys()-self.seen):
+            self.entries.pop(key,None)
+
+def draw_deck(canvas,family,width,ids,rows,state,selected,now,*,show_monthly=True,monthly_cap=MONTHLY_TARGET,motion=None,animation_time=None):
     canvas.delete("all")
+    if motion is not None:
+        motion.begin()
+        if animation_time is None:
+            animation_time=time.monotonic()
     hit=[]
     ink="#edf4f7"; muted="#8faab9"; cyan="#63e8fc"; dim="#243b49"; amber="#ffbc91"
     def tx(x,y,value,color=ink,size=11,weight="normal",anchor="nw",face=family,max_width=None):
@@ -701,10 +958,13 @@ def draw_deck(canvas,family,width,ids,rows,state,selected,now):
         canvas.create_text(x,y,**opts)
     def line(*xy, color=dim, thickness=1):
         canvas.create_line(*xy,fill=color,width=thickness)
-    c5,c7,cm=round(width*.38),round(width*.59),round(width*.80)
-    for x,label,key in ((22,"ACCOUNT","name"),(c5,"5H REMAINING","left5"),(c7,"7D REMAINING","left7"),(cm,"MONTHLY","monthly_remaining_pct")):
+    c5,c7=(round(width*.38),round(width*.59)) if show_monthly else (round(width*.46),round(width*.76))
+    cm=round(width*.80)
+    headers=[(22,"ACCOUNT","name"),(c5,"5H REMAINING","left5"),(c7,"7D REMAINING","left7")]
+    if show_monthly:
+        headers.append((cm,"MONTHLY","monthly_balance" if monthly_cap is None else "monthly_remaining_pct"))
+    for x,label,key in headers:
         tx(x,6,label,muted,9,"bold","nw" if x==22 else "n")
-        hit.append((x-2 if x==22 else x-65,0,x+115 if x==22 else x+65,28,"sort",key))
     line(2,31,width-3,31)
     if not ids:
         tx(24,61,"No accounts added",size=17)
@@ -718,7 +978,7 @@ def draw_deck(canvas,family,width,ids,rows,state,selected,now):
         stat,ident,_,stamp=state.get(name,("Checking",None,(),now))
         five=exact_window(limits,300,now)
         seven=exact_window(limits,10080,now)
-        monthly=monthly_gauge(details,now)
+        monthly=monthly_gauge(details,now,monthly_cap) if show_monthly else (None,"","unknown","")
         target_hit=monthly[0]==0 and monthly[2]=="target"
         exhausted=any(window is not None and window[1]==0 for window in (five,seven)) or (monthly[0]==0 and monthly[2]=="monthly")
         live=stat=="Live" and now-stamp<=POLL+20
@@ -737,7 +997,9 @@ def draw_deck(canvas,family,width,ids,rows,state,selected,now):
         tx(22,y+gauge_caption_top,("QUOTA REACHED" if exhausted else "TARGET REACHED" if target_hit else f"Updated {max(0,int(now-stamp))}s ago") if live else ("STALE" if stat=="Live" else concise_status(stat)[:24]),signal,9,"bold",max_width=round(width*.27)-32)
         tx(width-25,y+15,"···",cyan,15,"bold","n")
         def gauge(cx,pct,value,caption,reset=None,sort_key=None):
-            hue=amber if pct==0 else muted if pct is None else cyan
+            hue=amber if pct==0 or value=="0" else muted if value in ("-","—") else cyan
+            visual,pulse=motion.sample((name,sort_key),pct,value,animation_time) if motion is not None else (pct,0.0)
+
             cy=y+58
             def arc(radius,paint,thickness,start=225,sweep=270):
                 box=(cx-radius,cy-radius,cx+radius,cy+radius)
@@ -749,28 +1011,34 @@ def draw_deck(canvas,family,width,ids,rows,state,selected,now):
                 ca,sa=math.cos(angle),math.sin(angle)
                 start_r=37 if k%5==0 else 39
                 col="#607f90" if k%5==0 else "#345362"
-                if pct is not None and k>0 and k*100<=pct*30:
+                if visual is not None and k>0 and k*100<=visual*30:
                     col=hue if k%5==0 else "#43849a"
                 line(cx+start_r*ca,cy-start_r*sa,cx+42*ca,cy-42*sa,color=col)
-            if pct is not None and pct>0:
-                sweep=min(270,pct*2.7)
+            if visual is not None and visual>0:
+                sweep=min(270,visual*2.7)
                 arc(32,hue,3,sweep=sweep)
                 theta=math.radians(225-sweep)
                 x,y0=cx+32*math.cos(theta),cy-32*math.sin(theta)
                 canvas.create_oval(x-2,y0-2,x+2,y0+2,fill=hue,outline="")
+            if pulse>0:
+                tail=225-270*(1-pulse)
+                strength=round(30+55*pulse)
+                arc(36,f"#{strength//2:02x}{strength:02x}{strength+20:02x}",1,start=tail,sweep=18)
             size=17 if len(value)<5 else 12 if len(value)<8 else 10
             tx(cx,cy,value,hue,size,"bold","center","Consolas")
             if caption:
                 tx(cx,y+gauge_caption_top,caption,muted,9,anchor="n")
             if reset is not None:
                 tx(cx,y+gauge_caption_top,reset_label(reset,now),muted,9,anchor="n")
-                hit.append((cx-76,y+gauge_caption_top-4,cx+76,y+gauge_caption_top+22,"sort",sort_key))
         for cx,window,key in ((c5,five,"reset5"),(c7,seven,"reset7")):
             pct=window[1] if window else None
             gauge(cx,pct,"—" if pct is None else f"{pct}%","",window[3] if window else None,key)
-        gauge(cm,monthly[0],monthly[1],monthly[3])
+        if show_monthly:
+            gauge(cm,monthly[0],monthly[1],monthly[3])
         hit.extend([(3,y,width,y+panel_height,"row",name),(width-43,y+9,width-7,y+52,"menu",name)])
     canvas.configure(scrollregion=(0,0,width,max(220,43+len(ids)*row_height)))
+    if motion is not None:
+        motion.finish()
     return hit
 
 def embedded_icon(name):
@@ -780,18 +1048,82 @@ def embedded_icon(name):
         return loader.get_data(str(path))
     return path.read_bytes()
 
+def popover_position(x,y,width,height,window_width,window_height,margin=8):
+    return (max(margin,min(x,window_width-width-margin)),
+            max(margin,min(y,window_height-height-margin)))
+
+class InlineSheet:
+    """Modal-looking UI contained by the application's one root window."""
+    def __init__(self,tk,ttk,root,title,on_hide,on_cancel=None):
+        self.root=root
+        self.parent=root
+        self.on_hide=on_hide
+        self.on_cancel=on_cancel
+        self.closed=False
+        self.previous_focus=root.focus_get()
+        self.card=ttk.Frame(root,padding=1,style="OverlayBorder.TFrame")
+        self.body=ttk.Frame(self.card,padding=16)
+        self.body.pack(fill="both",expand=True)
+        header=ttk.Frame(self.body)
+        header.pack(fill="x",pady=(0,10))
+        ttk.Label(header,text=title,style="PopupTitle.TLabel").pack(side="left")
+        self.close_button=ttk.Button(header,text="×",width=3,command=self.dismiss)
+        self.close_button.pack(side="right",padx=(16,0))
+        self.error=tk.StringVar(value="")
+        self.error_label=ttk.Label(self.body,textvariable=self.error,style="Error.TLabel",wraplength=390)
+
+    def show(self):
+        self.card.place(relx=.5,rely=.5,anchor="center")
+        self.card.lift()
+        self.card.update_idletasks()
+        self.card.grab_set()
+        self.close_button.focus_set()
+
+    def set_error(self,message):
+        if self.closed:
+            return
+        self.error.set(message)
+        self.error_label.pack(fill="x",pady=(8,0))
+
+    def winfo_exists(self):
+        return not self.closed and bool(self.card.winfo_exists())
+
+    def after(self,delay,callback):
+        self.root.after(delay,lambda:callback() if self.winfo_exists() else None)
+
+    def dismiss(self):
+        if self.closed:
+            return
+        if self.on_cancel is not None and self.on_cancel() is False:
+            return
+        self.destroy()
+
+    def destroy(self):
+        if self.closed:
+            return
+        self.closed=True
+        self.card.grab_release()
+        self.card.destroy()
+        self.on_hide()
+        if self.previous_focus is not None and self.previous_focus.winfo_exists():
+            self.previous_focus.focus_set()
+
 def gui(exe):
     import tkinter as tk
-    from tkinter import ttk, simpledialog, messagebox
+    from tkinter import ttk
     q = queue.Queue()
     visible = threading.Event()
     visible.set()
     workers, state, logins, homes = {}, {}, {}, {}
     details_by_name={}
+    settings_path=BASE / "settings.json"
+    display=read_display_settings(settings_path)
     aliases_path = BASE / "labels.json"
     hidden_path = BASE / "hidden.json"
     hidden = hidden_profiles(preference_source(hidden_path))
     retired = {}
+    deleting=set()
+    sweep=[None]
     try:
         aliases = json.loads(preference_source(aliases_path).read_text(encoding="utf-8"))
         if not isinstance(aliases, dict):
@@ -857,7 +1189,9 @@ def gui(exe):
     if "sort" in images:
         sort_options["image"]=images["sort"]
     sort_picker=ttk.Menubutton(toolbar,**sort_options)
-    sort_menu=tk.Menu(sort_picker,tearoff=False)
+    menu_colors=dict(bg="#0c1821",fg="#d7eff5",activebackground="#174456",
+                     activeforeground="#a2f8fb",disabledforeground="#66838d")
+    sort_menu=tk.Menu(sort_picker,tearoff=False,**menu_colors)
     sort_picker.configure(menu=sort_menu)
     def sort_hint(event=None):
         hint.set("Sort: "+dict(SORT_OPTIONS)[order[0]]+(" ↓" if order[1] else " ↑"))
@@ -866,30 +1200,102 @@ def gui(exe):
     sort_picker.bind("<Leave>",lambda e:hint.set(""))
     canvas=tk.Canvas(frame,bg=COMMAND["background"],highlightthickness=0,bd=0,takefocus=True)
     canvas.pack(fill="both",expand=True)
+    active_sheet=[None]
+    active_menu=[None]
+    reposition_menu=[None]
+
+    def close_actions():
+        pop=active_menu[0]
+        if pop is not None:
+            active_menu[0]=None
+            reposition_menu[0]=None
+            pop.grab_release()
+            pop.destroy()
+
+    def begin_sheet(title,on_cancel=None):
+        close_actions()
+        if active_sheet[0] is not None:
+            active_sheet[0].dismiss()
+        def forget():
+            active_sheet[0]=None
+        sheet=InlineSheet(tk,ttk,root,title,forget,on_cancel)
+        active_sheet[0]=sheet
+        return sheet
+
+    def notice(title,text):
+        if active_sheet[0] is not None:
+            active_sheet[0].set_error(text)
+            return
+        sheet=begin_sheet(title)
+        ttk.Label(sheet.body,text=text,wraplength=390,justify="left").pack(anchor="w",pady=(0,12))
+        ttk.Button(sheet.body,text="OK",style="Primary.TButton",command=sheet.destroy).pack(side="right")
+        sheet.show()
+
+    def escape(event=None):
+        if active_menu[0] is not None:
+            close_actions()
+            canvas.focus_set()
+            return "break"
+        if active_sheet[0] is not None:
+            active_sheet[0].dismiss()
+            return "break"
+
+    root.bind("<Escape>",escape)
+    def fit_menu(event):
+        if event.widget is root and reposition_menu[0] is not None:
+            reposition_menu[0]()
+    root.bind("<Configure>",fit_menu,add="+")
     chosen=[None]
     hit=[]
+    gauge_motion=GaugeMotion()
+    pending_animation=[False]
     geometry={"width":780}
     drag={}
     def set_sort(code,descending):
         order[:]=[code,descending]
         sort_hint()
         render()
-    for code,label in SORT_OPTIONS:
-        sub=tk.Menu(sort_menu,tearoff=False)
-        for desc in (False,True):
-            wording=("Longest first" if desc else "Shortest first") if "reset" in code else ("High to low" if desc else "Low to high")
-            sub.add_command(label=wording,command=lambda key=code,rev=desc:set_sort(key,rev))
-        sort_menu.add_cascade(label=label,menu=sub)
+    sort_children=[]
+    def rebuild_sort_menu():
+        sort_menu.delete(0,"end")
+        for child in sort_children:
+            child.destroy()
+        sort_children.clear()
+        for code,label in SORT_OPTIONS:
+            if code.startswith("monthly_") and not display["show_monthly"]:
+                continue
+            if code=="monthly_remaining_pct" and display["monthly_cap"] is None:
+                continue
+            sub=tk.Menu(sort_menu,tearoff=False,**menu_colors)
+            sort_children.append(sub)
+            for desc in (False,True):
+                wording=("Longest first" if desc else "Shortest first") if "reset" in code else ("High to low" if desc else "Low to high")
+                sub.add_command(label=wording,command=lambda key=code,rev=desc:set_sort(key,rev))
+            sort_menu.add_cascade(label=label,menu=sub)
+    rebuild_sort_menu()
+    positions={}
+    def label_for(name):
+        identity=state.get(name,("",None))[1]
+        return profile_label(name,aliases,identity,positions.get(name))
+
     def render():
         now=time.time()
         rows={}
         for name in homes:
             stat,_,lim,stamp=state.get(name,("Checking",None,(),now))
             fresh=stat=="Live" and now-stamp<=POLL+20 and name not in logins
-            rows[name]=(profile_label(name,aliases),lim if fresh else (),details_by_name.get(name,{}) if fresh else {})
-        ids=rank_profiles(order[0],order[1],rows,now)
+            rows[name]=(label_for(name),lim if fresh else (),details_by_name.get(name,{}) if fresh else {})
+        ids=rank_profiles(order[0],order[1],rows,now,display["monthly_cap"])
         width=max(geometry["width"],canvas.winfo_width() or 0)
-        hit[:]=draw_deck(canvas,family,width,ids,rows,state,chosen[0],now)
+        hit[:]=draw_deck(canvas,family,width,ids,rows,state,chosen[0],now,
+                         show_monthly=display["show_monthly"],monthly_cap=display["monthly_cap"],motion=gauge_motion)
+        if gauge_motion.running and root.state()!="iconic" and not pending_animation[0]:
+            pending_animation[0]=True
+            root.after(34,animate_gauges)
+    def animate_gauges():
+        pending_animation[0]=False
+        if root.state()!="iconic":
+            render()
     def target(e, kinds=None):
         ox,oy=canvas.canvasx(e.x),canvas.canvasy(e.y)
         for x0,y0,x1,y1,kind,key in sorted(hit,key=lambda h:h[4]=="row"):
@@ -914,9 +1320,7 @@ def gui(exe):
         if moved:
             return
         kind,key=target(e)
-        if kind=="sort":
-            set_sort(key,not order[1] if order[0]==key else False)
-        elif kind in ("row","menu"):
+        if kind in ("row","menu"):
             chosen[0]=key
             render()
             if kind=="menu":
@@ -930,46 +1334,52 @@ def gui(exe):
         w = workers[name] = Reader(name, homes[name], exe, q, visible)
         w.start()
     def add_rows(skip=None):
-        for name, home in profiles():
-            if name not in homes and name not in hidden and name not in retired:
+        roster=list(profiles())
+        positions.clear()
+        positions.update(profile_positions(name for name,_ in roster))
+        for name, home in roster:
+            if name not in homes and name not in hidden and name not in retired and name not in deleting:
                 homes[name] = home
                 if name != skip:
                     start_reader(name)
         render()
+    def sweep_deletions():
+        if sweep[0] is None or not sweep[0].is_alive():
+            sweep[0]=threading.Thread(target=cleanup_pending_profiles,args=(tuple(deleting),),daemon=True)
+            sweep[0].start()
     def refresh():
+        sweep_deletions()
         add_rows()
         for w in workers.values():
             w.refresh.set()
     def login(name):
         if logins:
-            messagebox.showinfo("Sign-in in progress","Finish or close the existing Codex sign-in first.",parent=root)
+            notice("Sign-in in progress","Finish or close the existing Codex sign-in first.")
             return
         if state.get(name, ("",None))[1] is not None:
-            messagebox.showinfo("Already signed in","This profile already has a ChatGPT login. Use Add account for another login.",parent=root)
+            notice("Already signed in","This profile already has a ChatGPT login. Use Add account for another login.")
             return
         try:
             homes[name].mkdir(parents=True, exist_ok=True)
         except OSError:
-            messagebox.showerror("Could not open sign-in","This profile folder is not available.",parent=root)
+            notice("Could not open sign-in","This profile folder is not available.")
             return
         old=workers.pop(name,None)
         if old:
             old.stop.set()
         events=queue.Queue()
         cancel=threading.Event()
-        dialog=tk.Toplevel(root)
-        dialog.title(f"Sign in • {profile_label(name,aliases)}")
-        dialog.configure(background=COMMAND["background"])
-        dialog.transient(root)
-        dialog.resizable(False,False)
-        dialog_box=ttk.Frame(dialog,padding=16)
-        dialog_box.pack(fill="both",expand=True)
-        ttk.Label(dialog_box,text="Sign in to Codex",style="PopupTitle.TLabel").pack(anchor="w",pady=(3,0))
+        link=[None]
+        def cancel_login():
+            cancel.set()
+            link[0]=None
+        dialog=begin_sheet("Sign in to Codex",cancel_login)
+        dialog_box=dialog.body
+        ttk.Label(dialog_box,text=label_for(name),style="Restore.TLabel").pack(anchor="w")
         note=tk.StringVar(value="Getting the official sign-in link…")
         ttk.Label(dialog_box,textvariable=note,width=58,wraplength=420).pack(anchor="w",pady=8)
         button_row=ttk.Frame(dialog_box)
         button_row.pack(anchor="w")
-        link=[None]
         def open_browser():
             if link[0]:
                 if not webbrowser.open(link[0]):
@@ -979,19 +1389,13 @@ def gui(exe):
                 root.clipboard_clear()
                 root.clipboard_append(link[0])
                 note.set("Copied. Paste into a browser on this PC. Keep the sign-in link private.")
-        def dismiss():
-            cancel.set()
-            link[0]=None
-            if dialog.winfo_exists():
-                dialog.destroy()
         btn_open=icon_button(button_row,"open","Open in browser",open_browser,state="disabled")
         btn_copy=icon_button(button_row,"copy","Copy link",copy_link,state="disabled")
-        btn_close=icon_button(button_row,"close","Close",dismiss)
+        btn_close=icon_button(button_row,"close","Close",dialog.dismiss)
         for column,(btn,caption) in enumerate(((btn_open,"Open in browser"),(btn_copy,"Copy link"),(btn_close,"Close"))):
             btn.grid(row=0,column=column,padx=7)
             ttk.Label(button_row,text=caption,style="Muted.TLabel").grid(row=1,column=column,padx=7,pady=(4,0))
-        dialog.protocol("WM_DELETE_WINDOW",dismiss)
-        dialog.bind("<Escape>",lambda event:dismiss())
+        dialog.show()
         def launch():
             if old:
                 old.join()
@@ -1025,12 +1429,12 @@ def gui(exe):
         return chosen[0] if chosen[0] in homes else None
     def new_profile():
         if logins:
-            messagebox.showinfo("Sign-in in progress","Finish or close the existing Codex sign-in first.",parent=root)
+            notice("Sign-in in progress","Finish or close the existing Codex sign-in first.")
             return
         try:
             name, _ = allocate_profile()
         except (OSError, ValueError):
-            messagebox.showerror("Could not add profile", "Could not prepare a local profile. Existing accounts were not changed.",parent=root)
+            notice("Could not add profile","Could not prepare a local profile. Existing accounts were not changed.")
             return
         add_rows(skip=name)
         chosen[0]=name
@@ -1040,80 +1444,195 @@ def gui(exe):
         if name:
             login(name)
         else:
-            messagebox.showinfo("Select profile","Select the profile to sign in first.",parent=root)
+            notice("Select profile","Select the profile to sign in first.")
     def rename():
         name=selected()
         if not name:
             return
-        label=simpledialog.askstring("Display name","Label only; your login stays the same.",
-                                     initialvalue=profile_label(name,aliases),parent=root)
-        if label is None:
-            return
-        label=" ".join(label.split())[:40] or name
-        new={**aliases,name:label}
-        try:
-            BASE.mkdir(parents=True,exist_ok=True)
-            aliases_path.parent.mkdir(parents=True,exist_ok=True)
-            temporary=aliases_path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(new),encoding="utf-8")
-            temporary.replace(aliases_path)
-        except OSError:
-            messagebox.showerror("Could not save label","No label was changed.",parent=root)
-            return
-        aliases.update(new)
-        render()
+        sheet=begin_sheet("Display name")
+        ttk.Label(sheet.body,text="Leave blank to use the name from your email.",style="Muted.TLabel").pack(anchor="w",pady=(0,8))
+        text=tk.StringVar(value=label_for(name))
+        entry=tk.Entry(sheet.body,textvariable=text,bg="#0b1620",fg="#ddf8fa",
+                       insertbackground="#84f0f7",relief="flat",bd=0,width=36,
+                       highlightthickness=1,highlightbackground="#305364",highlightcolor="#83e6ed")
+        entry.pack(fill="x",ipady=6,pady=(0,12))
+        def save_label(event=None):
+            label=" ".join(text.get().split())[:40]
+            new=dict(aliases)
+            if label:
+                new[name]=label
+            else:
+                new.pop(name,None)
+            try:
+                save_json(aliases_path,new)
+            except OSError:
+                sheet.set_error("Could not save the label. Your login is unchanged.")
+                return
+            aliases.clear()
+            aliases.update(new)
+            sheet.destroy()
+            render()
+        ttk.Button(sheet.body,text="Save",command=save_label,style="Primary.TButton").pack(side="right")
+        ttk.Button(sheet.body,text="Cancel",command=sheet.dismiss).pack(side="right",padx=(0,6))
+        entry.bind("<Return>",save_label)
+        sheet.show()
+        entry.focus_set()
+        entry.selection_range(0,"end")
+
     def persist_hidden(value):
         try:
             save_hidden(hidden_path,value)
         except OSError:
-            messagebox.showerror("Could not save account visibility","No Codex login was changed.",parent=root)
+            notice("Could not save account visibility","No Codex login was changed.")
             return False
         return True
+
     def remove_selected():
         name=selected()
         if not name:
-            messagebox.showinfo("Select account","Select the account to remove from the checker.",parent=root)
+            notice("Select account","Select the account to remove from the checker.")
             return
         if name in logins:
-            messagebox.showinfo("Sign-in in progress","Finish or close this account's sign-in first.",parent=root)
+            notice("Sign-in in progress","Finish or close this account's sign-in first.")
             return
-        label=profile_label(name,aliases)
-        if not messagebox.askyesno("Remove from checker?",f"Hide {label} and stop monitoring it? Your Codex login stays signed in. You can restore this row anytime.",parent=root):
+        label=label_for(name)
+        sheet=begin_sheet("Hide this account?")
+        ttk.Label(sheet.body,text=f"{label} will stop being monitored. Your Codex sign-in is unchanged.",
+                  wraplength=380,justify="left").pack(anchor="w",pady=(0,10))
+        def remove():
+            if not persist_hidden(hidden | {name}):
+                return
+            hidden.add(name)
+            old=workers.pop(name,None)
+            if old is not None:
+                retired[name]=old
+                old.stop.set()
+            state.pop(name,None)
+            homes.pop(name,None)
+            details_by_name.pop(name,None)
+            if chosen[0]==name:
+                chosen[0]=None
+            sheet.destroy()
+            render()
+            hint.set(f"{label} removed from checker. Login unchanged.")
+        ttk.Button(sheet.body,text="Hide account",command=remove,style="Primary.TButton").pack(side="right")
+        ttk.Button(sheet.body,text="Cancel",command=sheet.dismiss).pack(side="right",padx=(0,6))
+        sheet.show()
+
+    def confirm_delete(name):
+        home=dict(profiles()).get(name)
+        if not name or home is None or name in logins or name in deleting:
+            notice("Delete from SENTRY","Finish sign-in first, then select a saved SENTRY profile.")
             return
-        if not persist_hidden(hidden | {name}):
-            return
-        hidden.add(name)
-        old=workers.pop(name,None)
-        if old is not None:
-            retired[name]=old
-            old.stop.set()
-        state.pop(name,None)
-        homes.pop(name,None)
-        details_by_name.pop(name,None)
-        if chosen[0]==name:
-            chosen[0]=None
-        render()
-        hint.set(f"{label} removed from checker. Login unchanged.")
+        label=label_for(name)
+        busy=[False]
+        def check_close():
+            if busy[0]:
+                sheet.set_error("Delete is still in progress. Please wait.")
+                return False
+            return True
+        sheet=begin_sheet("Delete from SENTRY",check_close)
+        body=sheet.body
+        ttk.Label(body,text=f"{label}",style="Amber.TLabel").pack(anchor="w",pady=(0,6))
+        identity=state.get(name,("",None))[1]
+        if identity and identity[0]:
+            ttk.Label(body,text=str(identity[0])[:96],style="Muted.TLabel",wraplength=400).pack(anchor="w",pady=(0,6))
+        ttk.Label(body,text="Permanently delete this local SENTRY profile and its saved Codex sign-in. It won't appear in Restore. Your ChatGPT account is not deleted.",
+                  wraplength=400,justify="left").pack(anchor="w",pady=(0,8))
+        bar=ttk.Frame(body)
+        bar.pack(fill="x",pady=(10,0))
+
+        def begin():
+            if busy[0]:
+                return
+            # Never delete while the same profile's reader may be using its home.
+            busy[0]=True
+            deleting.add(name)
+            go.configure(state="disabled")
+            sheet.set_error("Signing out of this local Codex profile…")
+            old=workers.pop(name,None) or retired.pop(name,None)
+            if old is not None:
+                old.stop.set()
+            result=queue.Queue()
+            def run():
+                try:
+                    if old is not None:
+                        old.join(timeout=7)
+                        if old.is_alive():
+                            result.put((False,"Could not stop monitoring. Nothing was deleted."))
+                            return
+                    result.put(delete_managed_profile(exe,name,home))
+                except Exception:
+                    result.put((False,"Delete could not finish. Check this profile before retrying."))
+            def poll():
+                try:
+                    ok,message=result.get_nowait()
+                except queue.Empty:
+                    sheet.after(120,poll)
+                    return
+                busy[0]=False
+                deleting.discard(name)
+                if not ok:
+                    sheet.set_error(message)
+                    go.configure(state="normal")
+                    if old is not None and old.is_alive():
+                        retired[name]=old
+                        homes.pop(name,None)
+                        details_by_name.pop(name,None)
+                        state.pop(name,None)
+                        render()
+                    elif name in homes:
+                        state[name]=("Checking",None,(),time.time())
+                        details_by_name.pop(name,None)
+                        start_reader(name)
+                        render()
+                    return
+                homes.pop(name,None)
+                details_by_name.pop(name,None)
+                state.pop(name,None)
+                hidden.discard(name)
+                aliases.pop(name,None)
+                prefs_ok=True
+                for path,value in ((hidden_path,sorted(hidden)),(aliases_path,aliases)):
+                    try:
+                        save_json(path,value)
+                    except OSError:
+                        prefs_ok=False
+                if chosen[0]==name:
+                    chosen[0]=None
+                sheet.destroy()
+                add_rows()
+                hint.set(message if prefs_ok else "Profile deleted; one local preference file could not be updated.")
+            threading.Thread(target=run,daemon=True).start()
+            poll()
+        go=ttk.Button(bar,text="Delete permanently",command=begin,style="Primary.TButton")
+        go.pack(side="right")
+        ttk.Button(bar,text="Cancel",command=sheet.dismiss).pack(side="right",padx=(0,6))
+        sheet.show()
+
     def restore_profiles():
         choices=[name for name,_ in profiles() if name in hidden]
         if not choices:
-            messagebox.showinfo("Restore account","No removed accounts are available to restore.",parent=root)
+            notice("Restore account","No hidden accounts to restore.")
             return
-        dialog=tk.Toplevel(root)
-        dialog.title("Restore account")
-        dialog.transient(root)
-        ttk.Label(dialog,text="Choose an account to show again.").pack(padx=12,pady=(12,4))
-        listing=tk.Listbox(dialog,selectmode="browse",exportselection=False,width=34,height=min(7,len(choices)))
+        dialog=begin_sheet("Restore account")
+        body=dialog.body
+        ttk.Label(body,text=f"HIDDEN ACCOUNTS   /   {len(choices)}",style="Restore.TLabel").pack(anchor="w",pady=(0,5))
+        border=ttk.Frame(body,padding=1,style="OverlayBorder.TFrame")
+        border.pack(fill="x",pady=(2,10))
+        listing=ttk.Treeview(border,show="tree",selectmode="browse",height=min(4,len(choices)),style="Restore.Treeview")
+        listing.column("#0",width=310,minwidth=250,stretch=True)
         for name in choices:
-            label=profile_label(name,aliases)
-            listing.insert("end",label if label==name else f"{label} ({name})")
-        listing.pack(padx=12,fill="both",expand=True)
-        listing.selection_set(0)
+            label=label_for(name)
+            listing.insert("","end",iid=name,text=label if label==name else f"{label}  ·  {name}")
+        listing.pack(fill="both",expand=True)
+        listing.selection_set(choices[0])
+        listing.focus(choices[0])
         def restore(event=None):
-            pick=listing.curselection()
-            if not pick:
+            pick=listing.selection()
+            if not pick or pick[0] not in hidden:
                 return
-            name=choices[pick[0]]
+            name=pick[0]
             if not persist_hidden(hidden - {name}):
                 return
             hidden.remove(name)
@@ -1121,29 +1640,135 @@ def gui(exe):
             add_rows()
             if name in homes:
                 chosen[0]=name
-            hint.set(f"{profile_label(name,aliases)} restored. Checking saved login.")
-        ttk.Button(dialog,text="Restore selected",command=restore).pack(pady=8)
+            hint.set(f"{label_for(name)} restored. Checking saved login.")
+        ttk.Button(body,text="Restore selected",command=restore,style="Primary.TButton").pack(side="right")
+        ttk.Button(body,text="Cancel",command=dialog.dismiss).pack(side="right",padx=(0,6))
+        def delete_hidden():
+            pick=listing.selection()
+            if pick:
+                confirm_delete(pick[0])
+        ttk.Button(body,text="Delete…",command=delete_hidden).pack(side="left")
         listing.bind("<Double-Button-1>",restore)
-        dialog.bind("<Escape>",lambda event: dialog.destroy())
+        listing.bind("<Return>",restore)
+        dialog.show()
         listing.focus_set()
-        dialog.grab_set()
+    def show_settings():
+        dialog=begin_sheet("Display settings")
+        container=dialog.body
+        visible_monthly=tk.BooleanVar(value=display["show_monthly"])
+        cap_text=tk.StringVar(value=monthly_entry_value(display["monthly_cap"]))
+        ttk.Checkbutton(container,text="  Show Monthly",variable=visible_monthly,style="HUD.TCheckbutton").pack(anchor="w")
+        ttk.Label(container,text="MAX MONTHLY CREDITS",style="Amber.TLabel").pack(anchor="w",pady=(12,5))
+        cap_row=ttk.Frame(container)
+        cap_row.pack(fill="x")
+        input_box=tk.Frame(cap_row,bg="#0b1620",highlightthickness=1,highlightbackground="#305364",highlightcolor="#83e6ed")
+        input_box.pack(side="left",fill="x",expand=True)
+        cap_entry=tk.Entry(input_box,textvariable=cap_text,width=18,relief="flat",bd=0,
+                           bg="#0b1620",fg="#ddf8fa",insertbackground="#84f0f7",
+                           selectbackground="#285064",selectforeground="#f2fcff",highlightthickness=0)
+        cap_entry.pack(fill="x",padx=7,ipady=6)
+        placeholder=tk.Label(input_box,text="None",bg="#0b1620",fg="#8ba5b3",bd=0,
+                             padx=0,pady=0,font=(family,10,"normal"))
+        def update_placeholder(*args):
+            if cap_text.get():
+                placeholder.place_forget()
+            else:
+                placeholder.place(x=8,rely=.5,anchor="w")
+                placeholder.lift()
+        placeholder.bind("<Button-1>",lambda e:cap_entry.focus_set())
+        cap_text.trace_add("write",update_placeholder)
+        update_placeholder()
+        ttk.Button(cap_row,text="None",command=lambda:cap_text.set("")).pack(side="right",padx=(8,0))
+        ttk.Label(container,text="Choose None to show credit balance only. This does not change your Codex limit.",
+                  style="Muted.TLabel",wraplength=305).pack(anchor="w",pady=(9,13))
+        buttons=ttk.Frame(container)
+        buttons.pack(fill="x")
+        def save(event=None):
+            try:
+                new=save_display_settings(settings_path,visible_monthly.get(),cap_text.get())
+            except (ValueError,OSError) as exc:
+                text=str(exc) if isinstance(exc,ValueError) else "Could not save display settings locally."
+                dialog.set_error(text)
+                return
+            display.update(new)
+            if not display["show_monthly"] and order[0].startswith("monthly_"):
+                order[:]=["reset5",False]
+            elif display["monthly_cap"] is None and order[0]=="monthly_remaining_pct":
+                order[0]="monthly_balance"
+            rebuild_sort_menu()
+            dialog.destroy()
+            render()
+            hint.set("Display settings saved.")
+        ttk.Button(buttons,text="Cancel",command=dialog.destroy).pack(side="right")
+        ttk.Button(buttons,text="Save",style="Primary.TButton",command=save).pack(side="right",padx=(0,6))
+        cap_entry.bind("<Return>",save)
+        dialog.show()
+        cap_entry.focus_set()
     def show_actions(e=None,*,keyboard=False):
         name=selected() if keyboard or e is None else target(e,{"row","menu"})[1]
         if name and not keyboard and e is not None:
             chosen[0]=name
             render()
-        menu=tk.Menu(root,tearoff=False,bg=COMMAND["panel"],fg=COMMAND["ink"],
-                     activebackground=COMMAND["selection"],activeforeground=COMMAND["ink"],font=(family,10,"normal"))
-        for label,enabled,action in account_menu(name,state,logins,sign_selected,rename,remove_selected,restore_profiles):
-            menu.add_command(label=label,state="normal" if enabled else "disabled",command=action)
-        try:
-            x=e.x_root if e is not None and not keyboard else root.winfo_pointerx()
-            y=e.y_root if e is not None and not keyboard else root.winfo_pointery()
-            menu.tk_popup(x,y)
-        finally:
-            menu.grab_release()
+        close_actions()
+        pop=ttk.Frame(root,style="OverlayBorder.TFrame",padding=1)
+        active_menu[0]=pop
+        listbox=ttk.Frame(pop,padding=(5,5))
+        listbox.pack(fill="both",expand=True)
+        ttk.Label(listbox,text="CONTROLS" if e is None else "ACCOUNT ACTIONS",
+                  style="Restore.TLabel").pack(anchor="w",padx=7,pady=(4,5))
+        entries=list(account_menu(name,state,logins,sign_selected,rename,remove_selected,restore_profiles))
+        entries.insert(3,("Delete from SENTRY…",bool(name and name not in logins and name not in deleting),lambda:confirm_delete(name)))
+        if e is None:
+            entries.insert(0,("Settings",True,show_settings))
+        enabled_buttons=[]
+        for label,enabled,action in entries:
+            def pick(act=action):
+                close_actions()
+                canvas.focus_set()
+                act()
+            button=ttk.Button(listbox,text=label,state="normal" if enabled else "disabled",command=pick)
+            button.pack(fill="x",pady=2)
+            if enabled:
+                enabled_buttons.append(button)
+        pop.update_idletasks()
+        if e is None:
+            x=toolbar.winfo_rootx()+toolbar.winfo_width()-pop.winfo_reqwidth()-root.winfo_rootx()
+            y=toolbar.winfo_rooty()+toolbar.winfo_height()-root.winfo_rooty()+6
+        else:
+            x=root.winfo_pointerx()-root.winfo_rootx()
+            y=root.winfo_pointery()-root.winfo_rooty()+5
+        def position(event=None):
+            if active_menu[0] is not pop:
+                return
+            px,py=popover_position(x,y,pop.winfo_reqwidth(),pop.winfo_reqheight(),
+                                  root.winfo_width(),root.winfo_height())
+            pop.place(x=px,y=py)
+            pop.lift()
+        def click_elsewhere(event):
+            px,py=pop.winfo_rootx(),pop.winfo_rooty()
+            if not(px<=event.x_root<px+pop.winfo_width() and py<=event.y_root<py+pop.winfo_height()):
+                close_actions()
+                canvas.focus_set()
+                return "break"
+        def advance(event,step):
+            pos=enabled_buttons.index(event.widget) if event.widget in enabled_buttons else 0
+            enabled_buttons[(pos+step)%len(enabled_buttons)].focus_set()
+            return "break"
+        for button in enabled_buttons:
+            button.bind("<Down>",lambda evt:advance(evt,1))
+            button.bind("<Up>",lambda evt:advance(evt,-1))
+            button.bind("<Return>",lambda evt,b=button: (b.invoke(),"break")[1])
+        pop.bind("<Button-1>",click_elsewhere)
+        reposition_menu[0]=position
+        position()
+        pop.grab_set()
+        if enabled_buttons:
+            enabled_buttons[0].focus_set()
         return "break"
     canvas.bind("<Button-3>",show_actions)
+    if sys.platform=="darwin":
+        canvas.bind("<Button-2>",show_actions)
+        canvas.bind("<Control-Button-1>",show_actions)
     canvas.bind("<Shift-F10>",lambda e:show_actions(e,keyboard=True))
     icon_button(toolbar,"add","Add account",new_profile).pack(side="left",padx=(5,0))
     sort_picker.pack(side="left",padx=(5,0))
@@ -1176,7 +1801,16 @@ def gui(exe):
                 start_reader(name)
         render()
         root.after(1000,tick)
+    def scheduled_cleanup():
+        sweep_deletions()
+        root.after(30000,scheduled_cleanup)
     def close():
+        if deleting:
+            notice("Delete in progress","Wait for the local profile delete to finish before closing SENTRY.")
+            return
+        close_actions()
+        if active_sheet[0] is not None:
+            active_sheet[0].dismiss()
         for _, cancel in logins.values():
             cancel.set()
         for thread, _ in logins.values():
@@ -1189,12 +1823,68 @@ def gui(exe):
         root.destroy()
     root.protocol("WM_DELETE_WINDOW",close)
     add_rows()
+    sweep_deletions()
+    root.after(30000,scheduled_cleanup)
     tick()
     root.mainloop()
+
+def executable(path, platform=None):
+    platform=sys.platform if platform is None else platform
+    if not path:
+        return None
+    p=Path(path).expanduser()
+    if not p.is_file():
+        return None
+    if platform=="win32":
+        return str(p.resolve()) if p.suffix.lower()==".exe" else None
+    return str(p.resolve()) if os.access(p,os.X_OK) else None
+
+def locate_codex(explicit=None,platform=None,environ=None,home=None):
+    platform=sys.platform if platform is None else platform
+    environ=os.environ if environ is None else environ
+    home=Path.home() if home is None else Path(home)
+    if explicit:
+        return executable(explicit,platform)
+    if platform=="win32":
+        installed=Path(environ.get("LOCALAPPDATA",home/"AppData"/"Local"))/"Programs"/"OpenAI"/"Codex"/"bin"/"codex.exe"
+        known=[installed]
+    else:
+        known=[]
+    filename="codex.exe" if platform=="win32" else "codex"
+    found=shutil.which(filename,path=environ.get("PATH",""))
+    known.append(found)
+    if platform=="darwin":
+        known.extend([home/".local"/"bin"/"codex",Path("/opt/homebrew/bin/codex"),Path("/usr/local/bin/codex")])
+    elif platform.startswith("linux"):
+        known.extend([home/".local"/"bin"/"codex",Path("/usr/local/bin/codex"),Path("/usr/bin/codex")])
+    for candidate in known:
+        path=executable(candidate,platform)
+        if path is not None:
+            return path
+    return None
+
+def gui_notice(message):
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+    except ImportError:
+        return False
+    try:
+        root=tk.Tk()
+        root.withdraw()
+        try:
+            messagebox.showerror("SENTRY",message,parent=root)
+        finally:
+            root.destroy()
+    except tk.TclError:
+        return False
+    return True
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex", help="Path to the official Codex executable")
+    parser.add_argument("--gui-launch", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--check", action="store_true", help="Check local prerequisites without signing in")
     parser.add_argument("action", nargs="?", choices=["add"])
     parser.add_argument("name", nargs="?")
     args = parser.parse_args()
@@ -1203,25 +1893,24 @@ def main():
             home = create_profile(args.name or "", reuse=True)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
-        home_ps = str(home).replace("'", "''")
-        print("Run these three lines in a NEW PowerShell window, then close it:")
-        print(f"$env:CODEX_HOME = '{home_ps}'")
-        print("$env:CODEX_SQLITE_HOME = $env:CODEX_HOME")
-        print("codex login")
+        if sys.platform=="win32":
+            hp = str(home).replace("'", "''")
+            print(f"$env:CODEX_HOME = '{hp}'")
+            print("$env:CODEX_SQLITE_HOME = $env:CODEX_HOME")
+            print("codex login")
+        else:
+            hp=shlex.quote(str(home))
+            print(f"CODEX_HOME={hp} CODEX_SQLITE_HOME={hp} codex login")
         return
-    installed = Path(os.getenv("LOCALAPPDATA", "")) / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe"
-    exe = args.codex or (str(installed) if os.name == "nt" and installed.is_file() else
-                         shutil.which("codex.exe" if os.name == "nt" else "codex"))
-    if not exe or not Path(exe).is_file() or (os.name == "nt" and Path(exe).suffix.lower() != ".exe"):
+    exe=locate_codex(args.codex)
+    if args.check:
+        import tkinter as tk
+        patchlevel=tk.Tcl().eval("info patchlevel")
+        print(f"Tcl {patchlevel}; Codex: {'found' if exe else 'not found'}")
+        raise SystemExit(0 if exe else 2)
+    if not exe:
         message="Official Codex executable not found. Install Codex or use --codex with its full executable path."
-        if os.name=="nt" and sys.stderr is None:
-            from tkinter import Tk, messagebox
-            notice=Tk()
-            notice.withdraw()
-            try:
-                messagebox.showerror("SENTRY",message,parent=notice)
-            finally:
-                notice.destroy()
+        if (args.gui_launch or sys.stderr is None) and gui_notice(message):
             raise SystemExit(2)
         parser.error(message)
     try:
@@ -1229,7 +1918,7 @@ def main():
     except OSError:
         # Existing profiles remain usable if the new folder is not writable.
         pass
-    gui(str(Path(exe).resolve()))
+    gui(exe)
 
 if __name__ == "__main__":
     main()

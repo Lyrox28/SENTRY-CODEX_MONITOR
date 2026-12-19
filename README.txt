@@ -14,6 +14,8 @@ SORT
  The initial order is shortest 5h reset first.
 
 MONTHLY & CREDITS
+ Use the top toolbar ... > Settings to change Max monthly credits or hide
+ the Monthly column. The setting is local and does not change Codex quotas.
  When an available credit amount is known, the gauge displays it as a
  percentage of your 250-credit target, e.g. 100 / 250 = 40%. The target is
  not an official entitlement. If no monthly amount is available, an explicit

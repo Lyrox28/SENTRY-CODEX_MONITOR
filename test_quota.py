@@ -47,6 +47,54 @@ for line in sys.stdin:
 '''
 
 class Tests(unittest.TestCase):
+    def test_cross_platform_storage_paths(self):
+        home=Path("/home/sample")
+        self.assertEqual(quota.platform_storage(home,"linux",{}),home/".local/share/SENTRY")
+        self.assertEqual(quota.platform_storage(home,"linux",{"XDG_DATA_HOME":"/alt"}),Path("/alt/SENTRY"))
+        self.assertEqual(quota.platform_storage(home,"linux",{"XDG_DATA_HOME":"relative"}),home/".local/share/SENTRY")
+        self.assertEqual(quota.platform_storage(home,"darwin",{"LOCALAPPDATA":"/ignored"}),home/"Library/Application Support/SENTRY")
+        self.assertEqual(quota.platform_storage(home,"win32",{"LOCALAPPDATA":"/win"}),Path("/win/SENTRY"))
+
+    @unittest.skipIf(os.name=="nt","POSIX executable bit fixture")
+    def test_detects_executable_codex_and_refuses_invalid_explicit_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            base=Path(td)
+            p=base/".local/bin/codex"
+            p.parent.mkdir(parents=True)
+            p.write_text("#!/bin/sh\n")
+            p.chmod(0o700)
+            self.assertEqual(quota.locate_codex(platform="darwin",environ={"PATH":""},home=base),str(p.resolve()))
+            self.assertEqual(quota.locate_codex(platform="linux",environ={"PATH":str(p.parent)},home=base),str(p.resolve()))
+            self.assertIsNone(quota.locate_codex(base/"missing",platform="linux",environ={"PATH":str(p.parent)},home=base))
+            p.chmod(0o600)
+            self.assertIsNone(quota.locate_codex(p,platform="linux",environ={"PATH":""},home=base))
+
+    def test_automatic_profile_label_uses_email_prefix_and_preserves_manual_name(self):
+        self.assertEqual(quota.profile_label("account-3",{},("jerome.sample@example.test","edu")),"jerome.sample")
+        self.assertEqual(quota.profile_label("account-3",{"account-3":"My Edu"},("jerome.sample@example.test","edu")),"My Edu")
+        self.assertEqual(quota.profile_label("account-3",{},None),"Account 3")
+        self.assertEqual(quota.profile_label("account-3",{},("invalid","edu")),"Account 3")
+        self.assertEqual(quota.profile_label("account-3",{},(None,"edu")),"Account 3")
+
+    def test_fallback_labels_count_hidden_profiles_and_compact_after_delete(self):
+        roster={"account-1":None,"account-3":None,"account-6":None,"account-7":None}
+        hidden=set()
+        def name(key,alias=None,ident=None):
+            return quota.profile_label(key,alias or {},ident,quota.profile_positions(roster).get(key))
+        self.assertEqual(name("account-7"),"Account 4")
+        hidden.add("account-3")
+        self.assertEqual(len([x for x in roster if x not in hidden]),3)
+        self.assertEqual(name("account-7"),"Account 4")
+        roster["account-11"]=None
+        self.assertEqual(name("account-11"),"Account 5")
+        roster.pop("account-3")
+        self.assertEqual(name("account-11"),"Account 4")
+        roster["account-14"]=None
+        self.assertEqual(name("account-14"),"Account 5")
+        self.assertEqual(name("account-14",{"account-14":"Custom"}),"Custom")
+        self.assertEqual(name("account-14",ident=("user@example.test","edu")),"user")
+        self.assertLess(quota.profile_order_key("account-7"),quota.profile_order_key("account-11"))
+
     def test_missing_is_not_full(self):
         self.assertEqual(quota.buckets({}), ())
         self.assertEqual(quota.buckets({"rateLimits":{"limitId":"other","primary":{"usedPercent":0}}}), ())
@@ -436,6 +484,236 @@ for line in sys.stdin:
             self.assertIn("Sign-in required",labels)
             self.assertFalse(any("not reported" in label.lower() for label in labels))
             self.assertEqual(target.configure.call_args.kwargs["scrollregion"][2],780)
+
+    def test_monthly_settings_save_reload_and_reject_invalid_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"SENTRY"/"settings.json"
+            self.assertEqual(quota.read_display_settings(path),{
+                "show_monthly":True,"monthly_cap":quota.amount("250")})
+            actual=quota.save_display_settings(path,False," 500 ")
+            self.assertFalse(actual["show_monthly"])
+            self.assertEqual(actual["monthly_cap"],quota.amount("500"))
+            self.assertEqual(actual,quota.read_display_settings(path))
+            before=path.read_bytes()
+            for bad in ("0","-12","NaN","Infinity","1e9","1,000","999999999999"):
+                with self.assertRaises(ValueError):
+                    quota.save_display_settings(path,True,bad)
+                self.assertEqual(path.read_bytes(),before)
+            self.assertEqual({f.name for f in path.parent.iterdir()},{"settings.json"})
+            path.write_text('{"show_monthly":false,"monthly_cap":"bad"}',encoding="utf-8")
+            self.assertEqual(quota.read_display_settings(path),{
+                "show_monthly":False,"monthly_cap":quota.amount("250")})
+
+    def test_no_cap_leaves_real_input_empty(self):
+        self.assertEqual(quota.monthly_entry_value(None),"")
+        self.assertEqual(quota.monthly_entry_value(quota.amount("250")),"250")
+        self.assertIsNone(quota.parse_monthly_cap(quota.monthly_entry_value(None)))
+
+    def test_blank_max_displays_only_an_actual_credit_amount(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"settings.json"
+            for label in ("None","none","  "):
+                saved=quota.save_display_settings(p,True,label)
+                self.assertIsNone(saved["monthly_cap"])
+                self.assertEqual(quota.read_display_settings(p),saved)
+            read=lambda amount: quota.billing_details({"rateLimits":{"credits":{"hasCredits":False,"balance":amount}}})
+            self.assertEqual(quota.monthly_gauge(read("0"),100,None),(None,"0","balance","Credit balance"))
+            self.assertEqual(quota.monthly_gauge(read("100.25"),100,None),(None,"100.25","balance","Credit balance"))
+            self.assertEqual(quota.monthly_gauge(read(None),100,None),(None,"-","unknown",""))
+            self.assertEqual(quota.metric("monthly_balance",(),read("100"),100,None),quota.amount("100"))
+            self.assertIsNone(quota.metric("monthly_remaining_pct",(),read("100"),100,None))
+            usage=quota.billing_details({"rateLimits":{"individualLimit":{"used":"50","unit":"credit"}}})
+            self.assertEqual(quota.monthly_gauge(usage,100,None),(None,"-","unknown",""))
+
+    def test_gauge_motion_interpolates_in_place_without_restarting_every_refresh(self):
+        motion=quota.GaugeMotion()
+        def sample(pct,value,now):
+            motion.begin()
+            result=motion.sample(("account-2","5h"),pct,value,now)
+            motion.finish()
+            return result
+        self.assertEqual(sample(80,"80%",0),(0,1))
+        middle,pulse=sample(80,"80%",.2)
+        self.assertGreater(middle,0)
+        self.assertLess(middle,80)
+        self.assertGreater(pulse,0)
+        self.assertEqual(sample(80,"80%",.5),(80,0))
+        self.assertFalse(motion.running)
+        self.assertEqual(sample(20,"20%",.7),(80,1))
+        self.assertEqual(sample(20,"20%",1.2),(20,0))
+        self.assertEqual(sample(None,"0",1.4),(None,1))
+        self.assertEqual(sample(None,"-",1.5),(None,0))
+        self.assertFalse(motion.entries)
+
+    def test_permanent_delete_signs_out_only_selected_managed_home(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(quota,"BASE",Path(d)/"SENTRY"):
+            one,home=quota.allocate_profile()
+            two,other=quota.allocate_profile()
+            default=Path(d)/".codex"
+            default.mkdir()
+            sentinel=default/"preserve.txt"
+            sentinel.write_text("keep")
+            with patch.object(quota.subprocess,"run",return_value=SimpleNamespace(returncode=0)) as run:
+                ok,msg=quota.delete_managed_profile("codex.exe","default",default)
+                self.assertFalse(ok)
+                run.assert_not_called()
+                ok,msg=quota.delete_managed_profile("codex.exe",one,other)
+                self.assertFalse(ok)
+                run.assert_not_called()
+                ok,msg=quota.delete_managed_profile("codex.exe",one,home)
+                self.assertTrue(ok)
+                self.assertIn("ChatGPT account itself was not deleted",msg)
+                self.assertEqual(run.call_args.args[0][-1],"logout")
+                self.assertEqual(run.call_args.kwargs["cwd"],home)
+                self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"],str(home))
+                self.assertEqual(dict(quota.profiles()),{two:other})
+                self.assertTrue(sentinel.is_file())
+
+    def test_permanent_delete_keeps_data_if_logout_fails(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(quota,"BASE",Path(d)/"SENTRY"):
+            key,home=quota.allocate_profile()
+            with patch.object(quota.subprocess,"run",return_value=SimpleNamespace(returncode=1)):
+                ok,msg=quota.delete_managed_profile("codex.exe",key,home)
+                self.assertFalse(ok)
+                self.assertIn("kept",msg)
+                self.assertEqual(dict(quota.profiles()),{key:home})
+                self.assertTrue((home/"config.toml").exists())
+
+    def test_locked_profile_stays_removed_and_cleanup_retries_without_reusing_id(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(quota,"BASE",Path(d)/"SENTRY"):
+            name,home=quota.allocate_profile()
+            (home/"config.toml").unlink()  # partial cleanup from an earlier version
+            (home/"remaining-local-file").write_text("test only")
+            rename=Path.rename
+            def locked(path,target):
+                if path==home:
+                    raise PermissionError("simulated Windows sharing violation")
+                return rename(path,target)
+            with patch.object(quota.subprocess,"run",return_value=SimpleNamespace(returncode=0)) as logout, \
+                 patch.object(Path,"rename",locked), patch.object(quota.time,"sleep"):
+                ok,notice=quota.delete_managed_profile("codex.exe",name,home)
+            self.assertTrue(ok)
+            self.assertIn("retry automatically",notice)
+            self.assertEqual(logout.call_args.kwargs["env"]["CODEX_HOME"],str(home))
+            self.assertEqual(quota.deletion_state("current",name),"pending")
+            self.assertTrue(home.is_dir())
+            self.assertNotIn(name,dict(quota.profiles()))
+            self.assertEqual(quota.allocate_profile()[0],"account-2")
+            with patch.object(quota.subprocess,"run") as no_logout:
+                quota.cleanup_pending_profiles()
+                no_logout.assert_not_called()
+            self.assertEqual(quota.deletion_state("current",name),"done")
+            self.assertFalse(home.exists())
+            self.assertNotIn(name,dict(quota.profiles()))
+            self.assertEqual(quota.allocate_profile()[0],"account-3")
+
+    def test_pending_profile_cleanup_refuses_redirected_paths(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(quota,"BASE",Path(d)/"SENTRY"):
+            target=Path(d)/"unrelated"
+            target.mkdir()
+            data=target/"do-not-delete"
+            data.write_text("keep")
+            name,home=quota.allocate_profile()
+            (home/"config.toml").unlink()
+            home.rmdir()
+            try:
+                home.symlink_to(target,target_is_directory=True)
+            except (OSError,NotImplementedError):
+                self.skipTest("Directory symlinks unavailable")
+            quota.save_json(quota.deletion_record("current",name),{"state":"pending"})
+            self.assertFalse(quota.physical_delete("current",name,delays=(0,)))
+            self.assertTrue(data.is_file())
+
+    def test_inline_dialog_only_cancels_on_dismiss_and_clamps_menu(self):
+        tk=SimpleNamespace(StringVar=Mock())
+        ttk=SimpleNamespace(Frame=Mock(),Button=Mock(),Label=Mock())
+        root=Mock()
+        hidden,cancel=Mock(),Mock()
+        dialog=quota.InlineSheet(tk,ttk,root,"Sign in to Codex",hidden,cancel)
+        self.assertIs(ttk.Frame.call_args_list[0].args[0],root)
+        dialog.show()
+        dialog.destroy()
+        hidden.assert_called_once()
+        cancel.assert_not_called()
+        hidden.reset_mock()
+        dialog=quota.InlineSheet(tk,ttk,root,"Sign in to Codex",hidden,cancel)
+        dialog.dismiss()
+        dialog.dismiss()
+        hidden.assert_called_once()
+        cancel.assert_called_once()
+        self.assertEqual(quota.popover_position(990,566,224,238,990,585),(758,339))
+        self.assertEqual(quota.popover_position(-10,-30,224,238,990,585),(8,8))
+
+    def test_toolbar_menu_opens_settings_and_restore_without_toplevel(self):
+        widgets=[]
+        def forbidden(*args,**kwargs):
+            self.fail("Opening a separate window is not allowed for SENTRY controls")
+        class Widget:
+            def __init__(self,parent=None,text=None,command=None,**kw):
+                self.parent,self.text,self.command=parent,text,command
+                widgets.append(self)
+            def state(self):
+                return "normal"
+            def winfo_exists(self): return True
+            def winfo_width(self): return 960
+            def winfo_height(self): return 590
+            def winfo_rootx(self): return 20
+            def winfo_rooty(self): return 40
+            def winfo_reqwidth(self): return 190
+            def winfo_reqheight(self): return 230
+            def __getattr__(self,name):
+                return lambda *args,**kw: None
+        tk=SimpleNamespace(Tk=Widget,Toplevel=forbidden,Canvas=Widget,Menu=Widget,Entry=Widget,Frame=Widget,Label=Widget,
+                           PhotoImage=Widget,TclError=RuntimeError,StringVar=Widget,BooleanVar=Widget,
+                           ttk=SimpleNamespace(**dict.fromkeys(("Frame","Label","Style","Button","Checkbutton","Menubutton","Treeview"),Widget)))
+        with tempfile.TemporaryDirectory() as d, patch.object(quota,"BASE",Path(d)), patch.dict(sys.modules,{"tkinter":tk}):
+            quota.allocate_profile()
+            quota.save_hidden(Path(d)/"hidden.json",{"account-1"})
+            quota.gui("mock-codex")
+            toolbar=next(w for w in widgets if w.text=="Account actions")
+            toolbar.command()
+            next(w for w in widgets if w.text=="Settings").command()
+            self.assertTrue(any(w.text=="Display settings" for w in widgets))
+            next(w for w in widgets if w.text=="Cancel").command()
+            toolbar.command()
+            next(w for w in reversed(widgets) if w.text=="Restore account" and w.command).command()
+            self.assertTrue(any(w.text=="HIDDEN ACCOUNTS   /   1" for w in widgets))
+            self.assertTrue(any(w.text=="Restore selected" for w in widgets))
+
+    def test_table_has_no_touch_sort_targets(self):
+        target=Mock()
+        now=100
+        lim=(("primary",50,300,250),("secondary",70,10080,540))
+        details=quota.billing_details({"rateLimits":{"credits":{"hasCredits":True,"balance":"100"}}})
+        hits=quota.draw_deck(target,"Arial",900,["a"],{"a":("Account A",lim,details)},
+                             {"a":("Live",None,lim,now)},None,now)
+        self.assertEqual({h[4] for h in hits},{"row","menu"})
+        self.assertTrue(any(x.kwargs["text"].startswith("Resets in") for x in target.create_text.call_args_list))
+
+    def test_custom_cap_updates_gauge_and_monthly_only_sort(self):
+        reset=100
+        detail=quota.billing_details({"rateLimits":{"credits":{"hasCredits":True,"balance":"100"}}})
+        lim=(("primary",25,300,650),("secondary",75,10080,950))
+        cap=quota.amount("500")
+        self.assertEqual(quota.monthly_gauge(detail,reset,cap),
+                         (20,"20%","balance","Balance: 100 / 500 credits"))
+        self.assertEqual(quota.metric("monthly_remaining_pct",lim,detail,reset,cap),20)
+        self.assertEqual(quota.metric("left5",lim,detail,reset,cap),25)
+        # An official credit cap keeps its own exact balance; the custom cap only scales the gauge.
+        reported=quota.billing_details({"rateLimits":{"individualLimit":{"unit":"credit","limit":"150","used":"50"}}})
+        self.assertEqual(quota.monthly_gauge(reported,reset,cap)[0],20)
+        self.assertEqual(quota.monthly_gauge(reported,reset,cap)[3],"100 / 500 credits")
+        target=Mock()
+        rows={"a":("A",lim,detail)}
+        state={"a":("Live",None,lim,reset)}
+        hits=quota.draw_deck(target,"Arial",900,["a"],rows,state,None,reset,
+                             show_monthly=False,monthly_cap=cap)
+        labels={x.kwargs["text"] for x in target.create_text.call_args_list}
+        self.assertNotIn("MONTHLY",labels)
+        self.assertNotIn("20%",labels)
+        self.assertIn("25%",labels)
+        self.assertIn("75%",labels)
+        self.assertFalse(any(h[-1].startswith("monthly_") for h in hits))
 
     def test_monthly_gauge_uses_250_only_if_credit_amount_is_known(self):
         view=lambda payload: quota.monthly_gauge(quota.billing_details(payload),100)
